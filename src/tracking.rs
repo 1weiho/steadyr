@@ -14,6 +14,7 @@ fn subpixel(left: f64, center: f64, right: f64) -> f64 {
     (left - right) / (2.0 * (left + right - 2.0 * center))
 }
 
+#[derive(Clone)]
 struct Gray {
     pixels: Vec<u8>,
     width: usize,
@@ -119,6 +120,133 @@ impl Gray {
         }
         total
     }
+
+    fn search(
+        &self,
+        next: &Self,
+        point: (i32, i32),
+        center: (i32, i32),
+        radius: i32,
+    ) -> Option<(i32, i32)> {
+        let (x, y) = point;
+        let (cx, cy) = center;
+        let mut best = u32::MAX;
+        let mut found = None;
+        for v in cy - radius..=cy + radius {
+            for u in cx - radius..=cx + radius {
+                if next.contains(u, v) {
+                    let cost = self.cost(next, x, y, u, v);
+                    if cost < best || (cost == best && (u, v) == center) {
+                        best = cost;
+                        found = Some((u, v));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn centered(&self, x: i32, y: i32) -> (f64, f64) {
+        (
+            x as f64 - (self.width - 1) as f64 / 2.0,
+            y as f64 - (self.height - 1) as f64 / 2.0,
+        )
+    }
+
+    fn refine(&self, next: &Self, x: i32, y: i32, u: i32, v: i32) -> Option<Track> {
+        let center = self.cost(next, x, y, u, v) as f64;
+        if center > (30 * 30 * SIDE * SIDE) as f64 {
+            return None;
+        }
+        let offset = |sx: i32, sy: i32| {
+            if center == 0.0 || !next.contains(u - sx, v - sy) || !next.contains(u + sx, v + sy) {
+                return 0.0;
+            }
+            let l = self.cost(next, x, y, u - sx, v - sy) as f64;
+            let r = self.cost(next, x, y, u + sx, v + sy) as f64;
+            subpixel(l, center, r)
+        };
+        let (px, py) = self.centered(x, y);
+        let (qx, qy) = self.centered(u, v);
+        Some(Track {
+            x: px,
+            y: py,
+            u: qx + offset(1, 0),
+            v: qy + offset(0, 1),
+        })
+    }
+}
+
+pub struct Tracker {
+    previous: Pyramid,
+    reference: Gray,
+    points: Vec<(i32, i32)>,
+    pose: Motion,
+    misses: u8,
+}
+
+impl Tracker {
+    pub fn new(first: Pyramid) -> Self {
+        let reference = first.0[0].clone();
+        let points = reference.features();
+        Self {
+            previous: first,
+            reference,
+            points,
+            pose: Motion::IDENTITY,
+            misses: 0,
+        }
+    }
+
+    pub fn advance(&mut self, current: Pyramid, mode: Mode) -> Option<Motion> {
+        let Some(step) = self.previous.motion(&current, mode) else {
+            *self = Self::new(current);
+            return None;
+        };
+        // Pairwise motion predicts the search area. Measuring against a common
+        // reference prevents small subpixel errors from accumulating over time.
+        let predicted = step.compose(self.pose);
+        let pose = match self.register(&current.0[0], predicted, mode) {
+            Some(pose) => {
+                self.misses = 0;
+                pose
+            }
+            // A transient blur or half-pixel shift can spoil a match for one
+            // frame. Keep predicting only while adjacent tracking is reliable.
+            None if self.misses < 3 => {
+                self.misses += 1;
+                predicted
+            }
+            None => {
+                *self = Self::new(current);
+                return Some(step);
+            }
+        };
+        let corrected = pose.compose(self.pose.inverse());
+        self.pose = pose;
+        self.previous = current;
+        Some(corrected)
+    }
+
+    fn register(&self, next: &Gray, predicted: Motion, mode: Mode) -> Option<Motion> {
+        let a = &self.reference;
+        let tracks: Vec<_> = self
+            .points
+            .par_iter()
+            .filter_map(|&(x, y)| {
+                let (px, py) = a.centered(x, y);
+                let (qx, qy) = predicted.apply(px, py);
+                let guess = (x + (qx - px).round() as i32, y + (qy - py).round() as i32);
+                let (u, v) = a.search(next, (x, y), guess, 3)?;
+                a.refine(next, x, y, u, v)
+            })
+            .collect();
+        let pose = estimate(&tracks, self.points.len(), mode)?;
+        let residual = pose.compose(predicted.inverse());
+        let radius = (a.width as f64).hypot(a.height as f64) / 2.0;
+        let error = residual.tx.hypot(residual.ty) + radius * (residual.a - 1.0).hypot(residual.b);
+        (error <= 2.0).then_some(pose)
+    }
 }
 
 pub struct Pyramid(Vec<Gray>);
@@ -194,52 +322,58 @@ impl Pyramid {
                 continue;
             }
             let (cx, cy) = (px + 2 * dx, py + 2 * dy);
-            let mut best = u32::MAX;
-            for v in cy - radius..=cy + radius {
-                for u in cx - radius..=cx + radius {
-                    if b.contains(u, v) {
-                        let cost = a.cost(b, px, py, u, v);
-                        if cost < best || (cost == best && (u, v) == (cx, cy)) {
-                            best = cost;
-                            (dx, dy) = (u - px, v - py);
-                        }
-                    }
-                }
-            }
-            if best == u32::MAX {
-                return None;
-            }
+            let (u, v) = a.search(b, (px, py), (cx, cy), radius)?;
+            (dx, dy) = (u - px, v - py);
             radius = 2;
         }
 
-        let (a, b) = (&self.0[0], &next.0[0]);
-        let (u, v) = (x + dx, y + dy);
-        let center = a.cost(b, x, y, u, v) as f64;
-        if center > (30 * 30 * SIDE * SIDE) as f64 {
-            return None;
-        }
-        let refine = |sx: i32, sy: i32| {
-            if center == 0.0 || !b.contains(u - sx, v - sy) || !b.contains(u + sx, v + sy) {
-                return 0.0;
-            }
-            let l = a.cost(b, x, y, u - sx, v - sy) as f64;
-            let r = a.cost(b, x, y, u + sx, v + sy) as f64;
-            subpixel(l, center, r)
-        };
-        let x = x as f64 - (a.width - 1) as f64 / 2.0;
-        let y = y as f64 - (a.height - 1) as f64 / 2.0;
-        Some(Track {
-            x,
-            y,
-            u: x + dx as f64 + refine(1, 0),
-            v: y + dy as f64 + refine(0, 1),
-        })
+        self.0[0].refine(&next.0[0], x, y, x + dx, y + dy)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subpixel_steps_do_not_accumulate_drift_or_bridge_a_cut() {
+        let (w, h) = (160, 96);
+        let texture: Vec<_> = (0..w * h)
+            .map(|i| {
+                let mut n = (i as u32).wrapping_mul(2_654_435_761);
+                n ^= n >> 13;
+                (n.wrapping_mul(0x85eb_ca6b) >> 24) as u16
+            })
+            .collect();
+        let frame = |quarter: usize| {
+            let pixels = (0..w * h)
+                .map(|i| {
+                    let x = (i % w + w - quarter / 4) % w;
+                    let row = (i / w) * w;
+                    let weight = (quarter % 4) as u16;
+                    ((texture[row + x] * (4 - weight) + texture[row + (x + w - 1) % w] * weight)
+                        / 4) as u8
+                })
+                .collect();
+            Pyramid::new(pixels, w, h)
+        };
+        let mut tracker = Tracker::new(frame(0));
+        let mut pose = Motion::IDENTITY;
+        for quarter in 1..=40 {
+            let step = tracker.advance(frame(quarter), Mode::Translation).unwrap();
+            pose = step.compose(pose);
+            assert!(
+                (pose.tx - quarter as f64 / 4.0).hypot(pose.ty) < 0.35,
+                "quarter={quarter} pose={pose:?} step={step:?} reference pose={:?}",
+                tracker.pose
+            );
+        }
+        let blank = Pyramid::new(vec![128; w * h], w, h);
+        assert!(tracker.advance(blank, Mode::Translation).is_none());
+        assert!(tracker.advance(frame(0), Mode::Translation).is_none());
+        let resumed = tracker.advance(frame(4), Mode::Translation).unwrap();
+        assert!((resumed.tx - 1.0).abs() < 0.1);
+    }
 
     #[test]
     fn sparse_edges_support_translation_but_not_a_cut() {

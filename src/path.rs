@@ -19,15 +19,23 @@ pub fn plan(steps: &[Option<Motion>], width: usize, height: usize, fps: f64, arg
     let half = (width as f64 / 2.0, height as f64 / 2.0);
 
     let mut finish_shot = |poses: &[Motion]| {
+        if poses.is_empty() {
+            return;
+        }
         let start = result.samples.len();
         let mut zoom: f64 = 1.0;
-        for (i, pose) in poses.iter().enumerate() {
-            let correction = if args.camera_lock {
-                pose.inverse()
-            } else {
-                smooth(poses, i, sigma)
-            };
-            let mut warp = correction.fraction(args.strength);
+        let mut warps = if args.camera_lock {
+            poses.iter().map(|p| p.inverse()).collect::<Vec<_>>()
+        } else {
+            stabilize(poses, sigma, half)
+        };
+        for warp in &mut warps {
+            *warp = warp.fraction(args.strength);
+        }
+        if args.camera_lock && !args.no_zoom {
+            reframe(&mut warps, half, args.max_zoom);
+        }
+        for mut warp in warps {
             if !args.no_zoom {
                 if required_zoom(warp, half) > args.max_zoom {
                     warp = constrain(warp, half, args.max_zoom);
@@ -60,10 +68,28 @@ pub fn plan(steps: &[Option<Motion>], width: usize, height: usize, fps: f64, arg
     result
 }
 
-fn smooth(poses: &[Motion], i: usize, sigma: f64) -> Motion {
+fn stabilize(poses: &[Motion], sigma: f64, half: (f64, f64)) -> Vec<Motion> {
     if sigma < 0.25 || poses.len() < 2 {
-        return Motion::IDENTITY;
+        return vec![Motion::IDENTITY; poses.len()];
     }
+    // First suppress fast shake. Use the resulting path, not noisy raw poses,
+    // to decide which frames belong together when filtering slower sway.
+    let guide: Vec<_> = poses
+        .iter()
+        .enumerate()
+        .map(|(i, p)| smooth(poses, i, sigma, None).compose(*p))
+        .collect();
+    poses
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let target = smooth(&guide, i, 6.0 * sigma, Some(half)).compose(guide[i]);
+            target.compose(p.inverse())
+        })
+        .collect()
+}
+
+fn smooth(poses: &[Motion], i: usize, sigma: f64, half: Option<(f64, f64)>) -> Motion {
     let radius = (sigma * 3.0).ceil() as usize;
     let start = i.saturating_sub(radius);
     let end = (i + radius + 1).min(poses.len());
@@ -75,12 +101,20 @@ fn smooth(poses: &[Motion], i: usize, sigma: f64) -> Motion {
     let mut sums = [[0.0; 2]; 4];
     for (j, &pose) in poses[start..end].iter().enumerate() {
         let t = (start + j) as f64 - i as f64;
-        let weight = (-0.5 * (t / sigma).powi(2)).exp();
+        let m = pose.compose(inverse);
+        let mut distance = (t / sigma).powi(2);
+        if let Some((w, h)) = half {
+            // A large reframe should not pull an otherwise still shot toward
+            // it seconds in advance. One spatial sigma is 8% of a frame.
+            distance += (m.tx / (0.16 * w)).powi(2)
+                + (m.ty / (0.16 * h)).powi(2)
+                + ((m.a - 1.0).powi(2) + m.b.powi(2)) / 0.08_f64.powi(2);
+        }
+        let weight = (-0.5 * distance).exp();
         moments[0] += weight;
         moments[1] += t * weight;
         moments[2] += t * t * weight;
         // S_t P_t^-1 in the current frame's coordinates, not the first frame's.
-        let m = pose.compose(inverse);
         let values = [m.tx, m.ty, m.b.atan2(m.a), m.a.hypot(m.b).ln()];
         for (sum, value) in sums.iter_mut().zip(values) {
             sum[0] += weight * value;
@@ -88,13 +122,47 @@ fn smooth(poses: &[Motion], i: usize, sigma: f64) -> Motion {
         }
     }
     let [w, wt, wtt] = moments;
-    let [tx, ty, angle, log_scale] = sums.map(|[v, vt]| (wtt * v - wt * vt) / (w * wtt - wt * wt));
+    let det = w * wtt - wt * wt;
+    if det < 1e-10 {
+        return Motion::IDENTITY;
+    }
+    let [tx, ty, angle, log_scale] = sums.map(|[v, vt]| (wtt * v - wt * vt) / det);
     let scale = log_scale.exp();
     Motion {
         a: scale * angle.cos(),
         b: scale * angle.sin(),
         tx,
         ty,
+    }
+}
+
+// A fixed framing offset can keep more of a locked shot inside the crop
+// budget. Ignore extreme positions such as the camera being lowered at the end.
+fn reframe(warps: &mut [Motion], half: (f64, f64), limit: f64) {
+    let coverage = |offset: Motion| {
+        warps
+            .iter()
+            .filter(|&&w| required_zoom(offset.compose(w), half) <= limit)
+            .count()
+    };
+    let original = coverage(Motion::IDENTITY);
+    if original == warps.len() {
+        return;
+    }
+    let center = |mut values: Vec<f64>| {
+        values.sort_unstable_by(f64::total_cmp);
+        let trim = values.len() / 10;
+        (values[trim] + values[values.len() - 1 - trim]) / 2.0
+    };
+    let offset = Motion {
+        tx: -center(warps.iter().map(|p| p.tx).collect()),
+        ty: -center(warps.iter().map(|p| p.ty).collect()),
+        ..Motion::IDENTITY
+    };
+    if required_zoom(offset, half) <= limit && coverage(offset) > original {
+        for warp in warps {
+            *warp = offset.compose(*warp);
+        }
     }
 }
 
@@ -140,12 +208,50 @@ mod tests {
     #[test]
     fn smooths_a_spike_without_braking_a_pan() {
         let mut path: Vec<_> = (0..31).map(|i| shift(i as f64 * 4.0)).collect();
-        for i in 0..path.len() {
-            assert!(smooth(&path, i, 3.0).tx.abs() < 1e-9);
+        for correction in stabilize(&path, 3.0, (160.0, 90.0)) {
+            assert!(correction.tx.abs() < 1e-9);
         }
         path[15].tx += 8.0;
-        let correction = smooth(&path, 15, 3.0);
+        let correction = stabilize(&path, 3.0, (160.0, 90.0))[15];
         assert!((-8.0..-6.0).contains(&correction.tx));
+    }
+
+    #[test]
+    fn suppresses_slow_sway_without_anticipating_a_late_reframe() {
+        let mut path: Vec<_> = (0..600)
+            .map(|i| shift(12.0 * (std::f64::consts::TAU * i as f64 / 120.0).sin()))
+            .collect();
+        let half = (270.0, 480.0);
+        let corrections = stabilize(&path, 10.5, half);
+        let energy: f64 = (210..390)
+            .map(|i| corrections[i].compose(path[i]).tx.powi(2))
+            .sum();
+        assert!((energy / 180.0).sqrt() < 3.0);
+        path[..420].fill(shift(0.0));
+        path[420..].fill(shift(200.0));
+        let corrections = stabilize(&path, 10.5, half);
+        assert!(corrections[300].tx.abs() < 1.5);
+        assert!(corrections.iter().all(|m| m.tx.is_finite()));
+        assert_eq!(
+            stabilize(&path, 0.0, half),
+            vec![Motion::IDENTITY; path.len()]
+        );
+    }
+
+    #[test]
+    fn lock_uses_one_crop_offset_and_ignores_a_late_outlier() {
+        let args = Args::parse_from(["steadyr", "in.mp4", "--camera-lock"]);
+        let mut steps = vec![Some(shift(0.0)); 21];
+        steps[0] = None;
+        steps[10] = Some(shift(18.0));
+        steps[20] = Some(shift(100.0));
+        let p = plan(&steps, 200, 300, 60.0, &args);
+        assert_eq!(p.limited, 1);
+        assert!(p.peak_zoom <= args.max_zoom);
+        for (i, m) in p.samples[..20].iter().enumerate() {
+            let raw = if i < 10 { 0.0 } else { 18.0 };
+            assert!((m.inverse().apply(raw, 0.0).0 - 9.0 * p.peak_zoom).abs() < 1e-8);
+        }
     }
 
     #[test]

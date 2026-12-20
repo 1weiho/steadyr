@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::Mode;
 use crate::motion::Motion;
-use crate::tracking::Pyramid;
+use crate::tracking::{Pyramid, Tracker};
 use crate::warp;
 
 pub struct Video<'a> {
@@ -102,17 +102,22 @@ impl<'a> Video<'a> {
         let scale = (640.0 / self.width.max(self.height) as f64).min(1.0);
         let width = ((self.width as f64 * scale).round() as usize).max(16);
         let height = ((self.height as f64 * scale).round() as usize).max(16);
-        let mut previous: Option<Pyramid> = None;
+        let mut tracker: Option<Tracker> = None;
         let mut steps = Vec::new();
         self.decode(width, height, true, |_, frame| {
             let current = Pyramid::new(frame.to_vec(), width, height);
-            let step = previous.as_ref().and_then(|p| p.motion(&current, mode));
+            let step = match &mut tracker {
+                Some(active) => active.advance(current, mode),
+                None => {
+                    tracker = Some(Tracker::new(current));
+                    None
+                }
+            };
             steps.push(step.map(|m| Motion {
                 tx: m.tx * self.width as f64 / width as f64,
                 ty: m.ty * self.height as f64 / height as f64,
                 ..m
             }));
-            previous = Some(current);
             Ok(())
         })?;
         ensure!(!steps.is_empty(), "no video frames decoded");

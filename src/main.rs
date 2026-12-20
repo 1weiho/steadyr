@@ -38,7 +38,7 @@ struct Args {
     #[arg(long, default_value_t = 1.0, value_parser = unit)]
     strength: f64,
 
-    /// Hold the first frame of each tracked shot instead of smoothing the path.
+    /// Keep each tracked shot fixed, shifting the crop if needed to hold more frames.
     #[arg(long, conflicts_with = "smooth")]
     camera_lock: bool,
 

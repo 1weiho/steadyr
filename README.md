@@ -32,7 +32,7 @@ steadyr input.mp4 --mode translation -o translation.mp4
 # Smooth a walking shot while keeping some handheld movement.
 steadyr input.mp4 --smooth 0.65 --strength 0.8 -o walk.mp4
 
-# For a stationary shot, use the first frame of each tracked segment as the reference.
+# Keep a stationary subject framed like a tripod shot.
 steadyr input.mp4 --camera-lock -o locked.mp4
 
 # Limit the crop to keep the subject in frame.
@@ -47,15 +47,15 @@ steadyr input.mp4 --no-zoom -o edges.mp4
 | `-m, --mode` | `similarity` | `similarity` corrects translation, rotation, and uniform scaling. `translation` corrects horizontal and vertical shifts only. |
 | `--smooth` | `0.35` | From 0 to 1. Higher values smooth motion over a longer time window. Set to 0 to disable smoothing. |
 | `--strength` | `1` | Fraction of the correction to apply, from 0 to 1. At 0, Steadyr still re-encodes the video without applying a geometric correction. |
-| `--camera-lock` | Off | Align each tracked segment to its first frame. Cannot be combined with `--smooth`. |
+| `--camera-lock` | Off | Hold each tracked segment still relative to its first frame. Automatic zoom may shift the crop once per segment to keep more frames locked. Cannot be combined with `--smooth`. |
 | `--max-zoom` | `1.15` | Limit automatic zoom to a factor between 1 and 2. Steadyr reduces the correction if needed. A factor of 1.15 allows up to 15% magnification, not a 15% loss of image area. |
 | `--no-zoom` | Off | Disable automatic zoom and the crop limit. Exposed edges appear black. Cannot be combined with `--max-zoom`. |
 | `-o, --output` | Next to the input | Write to a new MP4 file in an existing directory. |
 
 ## How It Works
 
-1. **Track motion.** FFmpeg decodes grayscale frames with a maximum long edge of 640 pixels. Steadyr selects corners across a grid, matches patches at multiple scales, and estimates camera motion from features that move together. If too few corners agree, it tries a whole-frame translation. Unreliable alignment starts a new segment so smoothing does not carry across a cut.
-2. **Smooth the camera path.** Steadyr fits a local line over time with Gaussian weights to preserve the speed of steady pans near the start and end of a shot. Each frame gets a correction `W = S × P⁻¹`, where `P` is the measured path and `S` is the target path. Automatic zoom stays constant within each segment to avoid visible changes in framing.
+1. **Track motion.** FFmpeg decodes grayscale frames with a maximum long edge of 640 pixels. Steadyr matches corner patches across multiple scales and falls back to a whole-frame shift when too few corners agree. It checks movement against a shared reference frame to reduce drift. If that reference no longer matches, Steadyr replaces it without interrupting the path. Losing frame-to-frame alignment starts a new segment.
+2. **Smooth the camera path.** A short window filters fast shake. A longer window reduces slow sway while giving less weight to frames with very different framing. Both use local linear fits to preserve steady pans. Camera lock instead aims for a fixed view. If the crop limit prevents a full lock, Steadyr tries one fixed crop offset and keeps it only if more frames fit. Automatic zoom stays constant within each segment.
 3. **Render the video.** FFmpeg decodes the video again at output resolution. Steadyr maps output pixels back to the source frame and samples them with bilinear interpolation. FFmpeg then encodes the result. Steadyr keeps only the path data and frames in use, never the entire uncompressed video. It moves the temporary file to the requested path only after encoding succeeds.
 
 ## Formats and Limitations
