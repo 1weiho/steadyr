@@ -9,6 +9,8 @@ const CLI: &str = env!("CARGO_BIN_EXE_steadyr");
 const WIDTH: usize = 320;
 const HEIGHT: usize = 180;
 const COUNT: usize = 36;
+// `auto` takes the GPU path where there is one, and `x264` never does.
+const ENCODERS: [&str; 2] = ["auto", "x264"];
 
 fn checked(cmd: &mut Command) -> Vec<u8> {
     let result = cmd.output().unwrap();
@@ -132,33 +134,81 @@ fn stabilizes_video_preserves_audio_and_refuses_overwrite() {
     let output = dir.path().join("手持 clip.stabilized.mp4");
     fixture(&input);
     let original = fs::read(&input).unwrap();
-    checked(Command::new(CLI).arg(&input));
+    let before = jitter(&input);
+    for encoder in ENCODERS {
+        checked(Command::new(CLI).arg(&input).args(["--encoder", encoder]));
 
-    let doc = probe(&output);
-    let streams = &doc["streams"];
-    assert_eq!(streams[0]["codec_name"], "h264");
-    assert_eq!(streams[0]["width"], WIDTH);
-    assert_eq!(streams[0]["height"], HEIGHT);
-    assert_eq!(streams[0]["avg_frame_rate"], "24/1");
-    assert_eq!(streams[1]["codec_name"], "aac");
-    let audio_seconds: f64 = streams[1]["duration"].as_str().unwrap().parse().unwrap();
-    assert!((audio_seconds - 1.5).abs() < 0.05);
+        let doc = probe(&output);
+        let streams = &doc["streams"];
+        assert_eq!(streams[0]["codec_name"], "h264");
+        assert_eq!(streams[0]["width"], WIDTH);
+        assert_eq!(streams[0]["height"], HEIGHT);
+        assert_eq!(streams[0]["avg_frame_rate"], "24/1");
+        assert_eq!(streams[1]["codec_name"], "aac");
+        let audio_seconds: f64 = streams[1]["duration"].as_str().unwrap().parse().unwrap();
+        assert!((audio_seconds - 1.5).abs() < 0.05);
 
-    let (before, after) = (jitter(&input), jitter(&output));
-    eprintln!("Marker motion RMS: {before:.3} → {after:.3} px/frame");
-    assert!(before > 3.0 && after < 0.35 * before);
+        let after = jitter(&output);
+        eprintln!("Marker motion RMS ({encoder}): {before:.3} → {after:.3} px/frame");
+        assert!(before > 3.0 && after < 0.35 * before);
 
-    let saved = fs::read(&output).unwrap();
-    assert!(
-        !Command::new(CLI)
-            .arg(&input)
-            .output()
-            .unwrap()
-            .status
-            .success()
+        let saved = fs::read(&output).unwrap();
+        assert!(
+            !Command::new(CLI)
+                .arg(&input)
+                .args(["--encoder", encoder])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&output).unwrap(), saved);
+        assert_eq!(fs::read(&input).unwrap(), original);
+        fs::remove_file(&output).unwrap();
+    }
+}
+
+#[test]
+fn keeps_picture_and_colors_when_nothing_is_corrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("tagged.mp4");
+    checked(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=30:duration=1,setparams=colorspace=bt709")
+            .args(["-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p"])
+            .args(["-colorspace", "bt709"])
+            .arg(&input),
     );
-    assert_eq!(fs::read(&output).unwrap(), saved);
-    assert_eq!(fs::read(&input).unwrap(), original);
+    let planes = |path: &Path| {
+        checked(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(path)
+                .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"]),
+        )
+    };
+    let source = planes(&input);
+    for encoder in ENCODERS {
+        let output = dir.path().join(format!("{encoder}.mp4"));
+        checked(
+            Command::new(CLI)
+                .arg(&input)
+                .args(["--strength", "0", "--encoder", encoder, "-o"])
+                .arg(&output),
+        );
+        assert_eq!(probe(&output)["streams"][0]["color_space"], "bt709");
+        let result = planes(&output);
+        assert_eq!(result.len(), source.len());
+        let sum: f64 = source
+            .iter()
+            .zip(&result)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        let rms = (sum / source.len() as f64).sqrt();
+        eprintln!("Coding error RMS ({encoder}): {rms:.3}");
+        assert!(rms < 3.0);
+    }
 }
 
 #[test]
@@ -190,19 +240,23 @@ fn handles_silent_rotated_video_and_fractional_frame_rate() {
             .args(["-c", "copy"])
             .arg(&input),
     );
-    checked(
-        Command::new(CLI)
-            .arg(&input)
-            .args(["--mode", "translation", "--camera-lock", "-o"])
-            .arg(&output),
-    );
-    let doc = probe(&output);
-    let streams = doc["streams"].as_array().unwrap();
-    assert_eq!(streams.len(), 1);
-    assert_eq!(streams[0]["width"], 96);
-    assert_eq!(streams[0]["height"], 160);
-    assert_eq!(streams[0]["avg_frame_rate"], "30000/1001");
-    assert_eq!(streams[0]["nb_frames"], "12");
+    for encoder in ENCODERS {
+        checked(
+            Command::new(CLI)
+                .arg(&input)
+                .args(["--mode", "translation", "--camera-lock"])
+                .args(["--encoder", encoder, "-o"])
+                .arg(&output),
+        );
+        let doc = probe(&output);
+        let streams = doc["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0]["width"], 96);
+        assert_eq!(streams[0]["height"], 160);
+        assert_eq!(streams[0]["avg_frame_rate"], "30000/1001");
+        assert_eq!(streams[0]["nb_frames"], "12");
+        fs::remove_file(&output).unwrap();
+    }
 }
 
 #[test]
@@ -234,17 +288,20 @@ fn normalizes_variable_frame_timing_without_truncating_audio() {
             ])
             .arg(&input),
     );
-    checked(Command::new(CLI).arg(&input));
     let before = probe(&input);
-    let after = probe(&output);
     let src = &before["streams"][0];
-    let video = &after["streams"][0];
     assert_ne!(src["r_frame_rate"], src["avg_frame_rate"]);
-    assert_eq!(video["avg_frame_rate"], src["avg_frame_rate"]);
-    assert_eq!(video["r_frame_rate"], video["avg_frame_rate"]);
-    let audio = &after["streams"][1];
-    let seconds: f64 = audio["duration"].as_str().unwrap().parse().unwrap();
-    assert!((seconds - 1.0).abs() < 0.04);
+    for encoder in ENCODERS {
+        checked(Command::new(CLI).arg(&input).args(["--encoder", encoder]));
+        let after = probe(&output);
+        let video = &after["streams"][0];
+        assert_eq!(video["avg_frame_rate"], src["avg_frame_rate"]);
+        assert_eq!(video["r_frame_rate"], video["avg_frame_rate"]);
+        let audio = &after["streams"][1];
+        let seconds: f64 = audio["duration"].as_str().unwrap().parse().unwrap();
+        assert!((seconds - 1.0).abs() < 0.04);
+        fs::remove_file(&output).unwrap();
+    }
 }
 
 #[test]
