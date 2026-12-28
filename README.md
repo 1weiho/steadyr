@@ -6,6 +6,8 @@ Steadyr is a Rust command-line tool that stabilizes handheld video. By default, 
 
 You need a Rust toolchain with Cargo and support for the 2024 edition. Make sure `ffmpeg` and `ffprobe` are on your `PATH` and that FFmpeg includes the libx264 and AAC encoders. Steadyr does not require OpenCV or libvidstab.
 
+On a Mac with Apple silicon and macOS 13 or later, Steadyr decodes, stabilizes, and encodes on the GPU and media engine. Building it there also requires the Xcode Command Line Tools. Other systems use FFmpeg and the CPU for everything.
+
 From the project root, install Steadyr and stabilize a video:
 
 ```sh
@@ -50,13 +52,39 @@ steadyr input.mp4 --no-zoom -o edges.mp4
 | `--camera-lock` | Off | Hold each tracked segment still relative to its first frame. Automatic zoom may shift the crop once per segment to keep more frames locked. Cannot be combined with `--smooth`. |
 | `--max-zoom` | `1.15` | Limit automatic zoom to a factor between 1 and 2. Steadyr reduces the correction if needed. A factor of 1.15 allows up to 15% magnification, not a 15% loss of image area. |
 | `--no-zoom` | Off | Disable automatic zoom and the crop limit. Exposed edges appear black. Cannot be combined with `--max-zoom`. |
+| `--encoder` | `auto` | `auto` uses the GPU when it can handle the input. `x264` always uses FFmpeg and libx264, which is much slower but produces smaller files. |
 | `-o, --output` | Next to the input | Write to a new MP4 file in an existing directory. |
 
 ## How It Works
 
-1. **Track motion.** FFmpeg decodes grayscale frames with a maximum long edge of 640 pixels. Steadyr matches corner patches across multiple scales and falls back to a whole-frame shift when too few corners agree. It checks movement against a shared reference frame to reduce drift. If that reference no longer matches, Steadyr replaces it without interrupting the path. Losing frame-to-frame alignment starts a new segment.
-2. **Smooth the camera path.** A short window filters fast shake. A longer window reduces slow sway while giving less weight to frames with very different framing. Both use local linear fits to preserve steady pans. Camera lock instead aims for a fixed view. If the crop limit prevents a full lock, Steadyr tries one fixed crop offset and keeps it only if more frames fit. Automatic zoom stays constant within each segment.
-3. **Render the video.** FFmpeg decodes the video again at output resolution. Steadyr maps output pixels back to the source frame and samples them with bilinear interpolation. FFmpeg then encodes the result. Steadyr keeps only the path data and frames in use, never the entire uncompressed video. It moves the temporary file to the requested path only after encoding succeeds.
+1. **Track motion.** Steadyr decodes the video and reduces each frame to grayscale with a maximum long edge of 640 pixels. It matches corner patches across multiple scales and falls back to a whole-frame shift when too few corners agree. It checks movement against a shared reference frame to reduce drift. If that reference no longer matches, Steadyr replaces it without interrupting the path. Losing frame-to-frame alignment starts a new segment.
+2. **Smooth the camera path.** A short window filters fast shake. A longer window reduces slow sway while giving less weight to frames with very different framing. Both use local linear fits to preserve steady pans. Camera lock instead aims for a fixed view. If the crop limit prevents a full lock, Steadyr tries one fixed crop offset and keeps it only if more frames fit. Automatic zoom stays constant within each segment and is rounded up to a whole percent, within the limit.
+3. **Render the video.** Steadyr maps output pixels back to the source frame and samples them with bilinear interpolation, then encodes the result. It moves the temporary file to the requested path only after encoding succeeds.
+
+### GPU Path
+
+On Apple silicon, the three steps overlap instead of running one after another:
+
+- Several VideoToolbox sessions decode different parts of the file at once. Metal keeps the decoded frames in memory, so most videos are decoded only once. The cache uses up to a third of the installed memory, and less when memory is short. Frames that do not fit are decoded again.
+- A frame is encoded as soon as later frames can no longer change its correction. If a later frame raises the zoom of the segment, Steadyr goes back and encodes the affected frames again.
+- Steadyr encodes H.264 with its own Metal compute shaders, because the hardware encoder is slower than the rest of the pipeline. The camera path provides the initial motion estimate. FFmpeg encodes only the audio.
+
+The GPU path reads MP4 and MOV files with square pixels, even dimensions, and a single video track. If it cannot read the input or fails partway, Steadyr processes the file with FFmpeg and libx264. That path decodes the video twice and never keeps the entire uncompressed video in memory.
+
+### Performance
+
+Processing time on an Apple M4 Pro with 24 GB of memory, compared with the original version that used only FFmpeg and the CPU:
+
+| Input | Before | GPU path | Speedup | Peak memory |
+| --- | --- | --- | --- | --- |
+| 1080p30 H.264, 20 s | 4.7 s | 0.61 s | 7.6× | 2.4 GB |
+| 1080p30 H.264, 60 s | 13.4 s | 1.27 s | 10.6× | 6.4 GB |
+| 4K30 10-bit HEVC, 20 s | 19.3 s | 1.77 s | 10.9× | 8.2 GB |
+| 4K30 10-bit HEVC, 60 s | 51.4 s | 4.99 s | 10.3× | 10.3 GB |
+
+These are medians of three runs on synthetic footage, with a single run for the original version. Startup and decoding take up most of the time for short 1080p clips, so they gain less.
+
+The GPU encoder uses a fixed quantizer and simpler compression than libx264, so files come out larger: about 1.4 times the size at 1080p and twice the size at 4K in these tests, at a similar measured quality. Use `--encoder x264` when size matters more than speed.
 
 ## Formats and Limitations
 
@@ -73,4 +101,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked -- --nocapture
 ```
 
-The integration tests run the actual CLI, FFmpeg, and FFprobe. They generate synthetic footage with known camera shake in a temporary directory and measure the root mean square displacement of two bright markers between consecutive frames. They also check audio, rotation, variable frame rates, exposed corners, and overwrite protection. You do not need to supply any footage.
+The integration tests run the actual CLI, FFmpeg, and FFprobe, once with each encoder. They generate synthetic footage with known camera shake in a temporary directory and measure the root mean square displacement of two bright markers between consecutive frames. They also check audio, color, rotation, variable frame rates, exposed corners, and overwrite protection. You do not need to supply any footage.

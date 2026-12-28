@@ -1,4 +1,5 @@
-use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::Mode;
 use crate::motion::{Motion, Track, estimate};
@@ -177,8 +178,7 @@ impl Gray {
     }
 }
 
-pub struct Tracker {
-    previous: Pyramid,
+struct Tracker {
     reference: Gray,
     points: Vec<(i32, i32)>,
     pose: Motion,
@@ -186,11 +186,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    pub fn new(first: Pyramid) -> Self {
+    fn new(first: &Pyramid) -> Self {
         let reference = first.0[0].clone();
         let points = reference.features();
         Self {
-            previous: first,
             reference,
             points,
             pose: Motion::IDENTITY,
@@ -198,8 +197,10 @@ impl Tracker {
         }
     }
 
-    pub fn advance(&mut self, current: Pyramid, mode: Mode) -> Option<Motion> {
-        let Some(step) = self.previous.motion(&current, mode) else {
+    /// Takes the motion measured from the previous frame to `current`, or None
+    /// at a cut, and returns it corrected for drift.
+    fn advance(&mut self, current: &Pyramid, step: Option<Motion>, mode: Mode) -> Option<Motion> {
+        let Some(step) = step else {
             *self = Self::new(current);
             return None;
         };
@@ -224,7 +225,6 @@ impl Tracker {
         };
         let corrected = pose.compose(self.pose.inverse());
         self.pose = pose;
-        self.previous = current;
         Some(corrected)
     }
 
@@ -232,7 +232,7 @@ impl Tracker {
         let a = &self.reference;
         let tracks: Vec<_> = self
             .points
-            .par_iter()
+            .iter()
             .filter_map(|&(x, y)| {
                 let (px, py) = a.centered(x, y);
                 let (qx, qy) = predicted.apply(px, py);
@@ -249,10 +249,10 @@ impl Tracker {
     }
 }
 
-pub struct Pyramid(Vec<Gray>);
+struct Pyramid(Vec<Gray>);
 
 impl Pyramid {
-    pub fn new(pixels: Vec<u8>, width: usize, height: usize) -> Self {
+    fn new(pixels: Vec<u8>, width: usize, height: usize) -> Self {
         let mut levels = vec![Gray {
             pixels,
             width,
@@ -268,13 +268,13 @@ impl Pyramid {
         Self(levels)
     }
 
-    pub fn motion(&self, next: &Self, mode: Mode) -> Option<Motion> {
+    fn motion(&self, next: &Self, mode: Mode) -> Option<Motion> {
         if self.0[0].pixels == next.0[0].pixels {
             return Some(Motion::IDENTITY);
         }
         let points = self.0[0].features();
         let tracks: Vec<_> = points
-            .par_iter()
+            .iter()
             .filter_map(|&(x, y)| self.track(next, x, y))
             .collect();
         estimate(&tracks, points.len(), mode).or_else(|| self.direct_translation(next))
@@ -331,6 +331,171 @@ impl Pyramid {
     }
 }
 
+/// Measures motion between consecutive frames, which may arrive in any order.
+/// Pairs are independent and run in parallel; only the comparison with the
+/// shared reference frame has to follow the order of the video.
+pub struct Analyzer {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    width: usize,
+    height: usize,
+    mode: Mode,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// Frames still needed by a pair, with the number of such pairs.
+    frames: HashMap<usize, (Arc<Pyramid>, u8)>,
+    /// Pair measurements waiting for their turn.
+    pairs: HashMap<usize, (Arc<Pyramid>, Option<Motion>)>,
+    steps: Vec<Option<Motion>>,
+    /// None while a worker is using it.
+    tracker: Option<Option<Tracker>>,
+    running: usize,
+    panicked: bool,
+    abandoned: bool,
+}
+
+/// Frames being processed at once, to bound memory if decoding is faster.
+const BACKLOG: usize = 64;
+
+impl Analyzer {
+    pub fn new(width: usize, height: usize, mode: Mode) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                width,
+                height,
+                mode,
+                state: Mutex::new(State {
+                    tracker: Some(None),
+                    ..State::default()
+                }),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Adds a frame. Blocks while too much earlier work is unfinished.
+    pub fn push(&self, index: usize, pixels: Vec<u8>) {
+        let mut state = self.shared.state.lock().unwrap();
+        while state.running >= BACKLOG {
+            state = self.shared.changed.wait(state).unwrap();
+        }
+        state.running += 1;
+        drop(state);
+        let shared = self.shared.clone();
+        rayon::spawn(move || {
+            let work = std::panic::AssertUnwindSafe(|| shared.process(index, pixels));
+            let failed = std::panic::catch_unwind(work).is_err();
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.panicked |= failed;
+            state.running -= 1;
+            drop(state);
+            shared.changed.notify_all();
+        });
+    }
+
+    /// Waits until at least `count` leading steps are known, then returns all
+    /// of them. None if the analysis was abandoned.
+    #[cfg_attr(not(metal), allow(dead_code))]
+    pub fn wait_for(&self, count: usize) -> Option<Vec<Option<Motion>>> {
+        let mut state = self.shared.state.lock().unwrap();
+        while state.steps.len() < count {
+            if state.panicked || state.abandoned {
+                return None;
+            }
+            state = self.shared.changed.wait(state).unwrap();
+        }
+        Some(state.steps.clone())
+    }
+
+    /// Releases anyone waiting for frames that will not come.
+    #[cfg_attr(not(metal), allow(dead_code))]
+    pub fn abandon(&self) {
+        self.shared.state.lock().unwrap().abandoned = true;
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits for all `count` frames and returns the step into each of them.
+    pub fn finish(self, count: usize) -> Vec<Option<Motion>> {
+        let mut state = self.shared.state.lock().unwrap();
+        while state.running > 0 {
+            state = self.shared.changed.wait(state).unwrap();
+        }
+        assert!(!state.panicked, "motion analysis panicked");
+        assert_eq!(state.steps.len(), count, "missing frames");
+        std::mem::take(&mut state.steps)
+    }
+}
+
+impl Shared {
+    fn process(&self, index: usize, pixels: Vec<u8>) {
+        let frame = Arc::new(Pyramid::new(pixels, self.width, self.height));
+        let mut state = self.state.lock().unwrap();
+        let mut ready = Vec::new();
+        let mut uses = 2;
+        if index == 0 {
+            uses = 1;
+            state.pairs.insert(0, (frame.clone(), None));
+        }
+        for (neighbor, first) in [(index.checked_sub(1), true), (Some(index + 1), false)] {
+            let Some(at) = neighbor else { continue };
+            let Some((other, left)) = state.frames.get_mut(&at) else {
+                continue;
+            };
+            *left -= 1;
+            uses -= 1;
+            ready.push(if first {
+                (index, other.clone(), frame.clone())
+            } else {
+                (at, frame.clone(), other.clone())
+            });
+            if *left == 0 {
+                state.frames.remove(&at);
+            }
+        }
+        if uses > 0 {
+            state.frames.insert(index, (frame, uses));
+        }
+        drop(state);
+
+        for (at, previous, current) in ready {
+            let step = previous.motion(&current, self.mode);
+            self.state.lock().unwrap().pairs.insert(at, (current, step));
+        }
+        self.register();
+    }
+
+    fn register(&self) {
+        let mut state = self.state.lock().unwrap();
+        // Another worker holding the tracker will also pick up this pair.
+        let Some(mut tracker) = state.tracker.take() else {
+            return;
+        };
+        loop {
+            let next = state.steps.len();
+            let Some((frame, step)) = state.pairs.remove(&next) else {
+                state.tracker = Some(tracker);
+                return;
+            };
+            drop(state);
+            let step = match &mut tracker {
+                Some(active) => active.advance(&frame, step, self.mode),
+                None => {
+                    tracker = Some(Tracker::new(&frame));
+                    None
+                }
+            };
+            state = self.state.lock().unwrap();
+            state.steps.push(step);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,10 +522,16 @@ mod tests {
                 .collect();
             Pyramid::new(pixels, w, h)
         };
-        let mut tracker = Tracker::new(frame(0));
+        let mut previous = frame(0);
+        let mut tracker = Tracker::new(&previous);
+        let mut advance = |tracker: &mut Tracker, next: Pyramid| {
+            let step = previous.motion(&next, Mode::Translation);
+            previous = next;
+            tracker.advance(&previous, step, Mode::Translation)
+        };
         let mut pose = Motion::IDENTITY;
         for quarter in 1..=40 {
-            let step = tracker.advance(frame(quarter), Mode::Translation).unwrap();
+            let step = advance(&mut tracker, frame(quarter)).unwrap();
             pose = step.compose(pose);
             assert!(
                 (pose.tx - quarter as f64 / 4.0).hypot(pose.ty) < 0.35,
@@ -369,9 +540,9 @@ mod tests {
             );
         }
         let blank = Pyramid::new(vec![128; w * h], w, h);
-        assert!(tracker.advance(blank, Mode::Translation).is_none());
-        assert!(tracker.advance(frame(0), Mode::Translation).is_none());
-        let resumed = tracker.advance(frame(4), Mode::Translation).unwrap();
+        assert!(advance(&mut tracker, blank).is_none());
+        assert!(advance(&mut tracker, frame(0)).is_none());
+        let resumed = advance(&mut tracker, frame(4)).unwrap();
         assert!((resumed.tx - 1.0).abs() < 0.1);
     }
 

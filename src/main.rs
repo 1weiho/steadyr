@@ -1,6 +1,9 @@
 mod media;
+#[cfg(metal)]
+mod metal;
 mod motion;
 mod path;
+mod timeline;
 mod tracking;
 mod warp;
 
@@ -15,6 +18,14 @@ enum Mode {
     Translation,
     /// Correct displacement, roll and uniform scale.
     Similarity,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
+enum Encoder {
+    /// Use the GPU when this machine and input support it, otherwise x264.
+    Auto,
+    /// Always use FFmpeg and x264. Slower, with smaller files.
+    X264,
 }
 
 #[derive(Parser, Debug)]
@@ -49,6 +60,9 @@ struct Args {
     /// Show uncovered edges in black instead of zooming or limiting correction.
     #[arg(long, conflicts_with = "max_zoom")]
     no_zoom: bool,
+
+    #[arg(long, value_enum, default_value_t = Encoder::Auto)]
+    encoder: Encoder,
 }
 
 fn unit(value: &str) -> Result<f64, String> {
@@ -71,6 +85,41 @@ fn default_output(input: &Path) -> PathBuf {
     let mut name = input.file_stem().unwrap_or_default().to_owned();
     name.push(".stabilized.mp4");
     input.with_file_name(name)
+}
+
+fn report(steps: &[Option<motion::Motion>], plan: &path::Plan) {
+    let resets = steps.iter().skip(1).filter(|step| step.is_none()).count();
+    if resets > 0 {
+        eprintln!("Tracking reset at {resets} frame(s) due to cuts or unreliable motion.");
+    }
+    eprintln!(
+        "[2/2] Rendering {} frames, peak zoom {:.3}×, correction limited on {} frame(s)",
+        steps.len(),
+        plan.peak_zoom,
+        plan.limited
+    );
+}
+
+/// Returns false if the FFmpeg path has to do the work instead.
+#[cfg(metal)]
+fn process_on_gpu(
+    engine: Option<metal::Engine>,
+    video: &media::Video,
+    args: &Args,
+    output: &Path,
+) -> Result<bool> {
+    let Some(engine) = engine else {
+        return Ok(false);
+    };
+    let Some(frames) = engine.timeline(video) else {
+        return Ok(false);
+    };
+    let audio = video.encode_audio()?;
+    if let Err(error) = engine.process(video, args, &frames, audio, output, report) {
+        eprintln!("{error:#}. Retrying with FFmpeg.");
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn main() -> Result<()> {
@@ -110,7 +159,20 @@ fn main() -> Result<()> {
         )
         .context("cannot create temporary output")?;
 
-    let video = media::Video::probe(&input)?;
+    // Opening the GPU engine takes about as long as running ffprobe.
+    #[cfg(metal)]
+    let (video, engine) = std::thread::scope(|scope| {
+        let engine =
+            (args.encoder == Encoder::Auto).then(|| scope.spawn(|| metal::Engine::open(&input)));
+        let video = media::Video::probe(&input);
+        (
+            video,
+            engine.and_then(|thread| thread.join().ok().flatten()),
+        )
+    });
+    #[cfg(not(metal))]
+    let video = media::Video::probe(&input);
+    let video = video?;
     eprintln!(
         "[1/2] Analyzing {}×{} at {:.3} fps ({:?})",
         video.width,
@@ -118,19 +180,16 @@ fn main() -> Result<()> {
         video.fps(),
         args.mode
     );
-    let steps = video.analyze(args.mode)?;
-    let resets = steps.iter().skip(1).filter(|step| step.is_none()).count();
-    if resets > 0 {
-        eprintln!("Tracking reset at {resets} frame(s) due to cuts or unreliable motion.");
+    #[cfg(metal)]
+    let done = process_on_gpu(engine, &video, &args, temp.path())?;
+    #[cfg(not(metal))]
+    let done = false;
+    if !done {
+        let steps = video.analyze(args.mode)?;
+        let plan = path::plan(&steps, true, video.width, video.height, video.fps(), &args);
+        report(&steps, &plan);
+        video.render(&plan.samples, temp.path())?;
     }
-    let plan = path::plan(&steps, video.width, video.height, video.fps(), &args);
-    eprintln!(
-        "[2/2] Rendering {} frames, peak zoom {:.3}×, correction limited on {} frame(s)",
-        steps.len(),
-        plan.peak_zoom,
-        plan.limited
-    );
-    video.render(&plan.samples, temp.path())?;
     temp.persist_noclobber(&output)
         .with_context(|| format!("cannot save {}", output.display()))?;
     println!("{}", output.display());
